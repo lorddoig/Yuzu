@@ -22,6 +22,7 @@ __declspec(allocate(".CRT$XCB")) [[maybe_unused]] static void(__cdecl* p_diag_in
 #include <spdlog/spdlog.h>
 
 #include <atomic>
+#include <cctype>
 #include <csignal>
 #ifndef _WIN32
 #include <unistd.h>
@@ -49,6 +50,29 @@ static void on_signal(int sig) {
     if (auto* a = g_agent.load(std::memory_order_acquire))
         a->stop();
 }
+
+namespace {
+// Value-aware truthiness for boolean env vars. CLI11's flag/envname binding is
+// presence-only (any value, including "0"/"false"/"", reads as true), which is a
+// footgun for a security flag like YUZU_TLS_SYSTEM_ROOTS (#1303 M-1). Accept the
+// usual affirmatives; everything else (incl. unset, empty, "0", "false") is false.
+bool env_truthy(const char* v) {
+    if (!v)
+        return false;
+    std::string s{v};
+    // Trim surrounding whitespace — a value templated from config management can
+    // carry a stray leading/trailing space (Hermes #1303 INFO); without this
+    // " true" would read false. Still safe-direction, just less surprising.
+    const auto ws = [](unsigned char c) { return std::isspace(c) != 0; };
+    while (!s.empty() && ws(static_cast<unsigned char>(s.front())))
+        s.erase(s.begin());
+    while (!s.empty() && ws(static_cast<unsigned char>(s.back())))
+        s.pop_back();
+    for (char& c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s == "1" || s == "true" || s == "yes" || s == "on";
+}
+} // namespace
 
 int main(int argc, char* argv[]) {
     fprintf(stderr, "[DIAG] main() entered\n");
@@ -84,12 +108,17 @@ int main(int argc, char* argv[]) {
         ->each([&cfg](const std::string&) { cfg.tls_enabled = false; });
     app.add_option("--ca-cert", cfg.tls_ca_cert, "PEM CA certificate for server verification")
         ->envname("YUZU_CA_CERT");
+    // NOTE: no ->envname() here — CLI11 binds an env var as PRESENT/ABSENT and
+    // ignores its value, so YUZU_TLS_SYSTEM_ROOTS=0 would still ENABLE the
+    // fallback (Hermes #1303 M-1, a footgun for a security flag). The env var is
+    // handled value-aware below (env_truthy), seeded before parse so this CLI flag
+    // still wins (it can only ever opt IN, the secure direction).
     app.add_flag("--tls-system-roots",
                  "Allow TLS verification against the SYSTEM trust store when no CA is pinned "
                  "(no --ca-cert and no install CA found). Use ONLY when the server certificate "
                  "chains to a public/corporate CA already in the system store — otherwise the "
-                 "agent fails closed (#1303).")
-        ->envname("YUZU_TLS_SYSTEM_ROOTS")
+                 "agent fails closed (#1303). Env: YUZU_TLS_SYSTEM_ROOTS=1/true/yes/on enables; "
+                 "0/false/no/off/unset disables.")
         ->each([&cfg](const std::string&) { cfg.tls_allow_system_trust = true; });
     app.add_option("--client-cert", cfg.tls_client_cert, "PEM client certificate for mTLS")
         ->envname("YUZU_CLIENT_CERT");
@@ -161,6 +190,12 @@ int main(int argc, char* argv[]) {
     bool remove_service = false;
     app.add_flag("--install-service", install_service, "Install as Windows service and exit");
     app.add_flag("--remove-service", remove_service, "Remove Windows service and exit");
+
+    // #1303 M-1: seed the security fallback from a VALUE-AWARE env var BEFORE parse
+    // so a passed --tls-system-roots CLI flag still wins (it only opts in). Without
+    // this, CLI11's presence-only envname would treat YUZU_TLS_SYSTEM_ROOTS=0 as
+    // "enabled" and silently re-open the fail-open posture the operator thinks is off.
+    cfg.tls_allow_system_trust = env_truthy(std::getenv("YUZU_TLS_SYSTEM_ROOTS"));
 
     CLI11_PARSE(app, argc, argv);
 

@@ -894,6 +894,7 @@ public:
                         "/etc/yuzu/certs/default-ca.pem",
 #endif
                     };
+                    std::string empty_ca_path; // a CA file existed but yielded no PEM
                     for (const char* p : kInstallCaPaths) {
                         std::error_code ec;
                         if (!std::filesystem::exists(p, ec))
@@ -903,8 +904,17 @@ public:
                             spdlog::info("Auto-discovered install CA at {}", p);
                             break;
                         }
+                        // #1303 M-2: present-but-empty (truncated) CA file — record
+                        // it so the fail-closed message names the real problem rather
+                        // than the generic "no CA found". Failing closed is still
+                        // correct (an empty root set pins nothing).
+                        empty_ca_path = p;
                     }
                     if (ssl_opts.pem_root_certs.empty()) {
+                        if (!empty_ca_path.empty())
+                            spdlog::error("Install CA at {} exists but is empty/unreadable (yielded "
+                                          "no PEM) — a truncated CA cannot pin the server.",
+                                          empty_ca_path);
                         // PKI #1303: fail CLOSED. No CA pinned and no install CA
                         // discovered → an empty pem_root_certs makes gRPC verify
                         // against the SYSTEM trust store, which does NOT trust a Yuzu
