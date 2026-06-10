@@ -904,13 +904,35 @@ public:
                             break;
                         }
                     }
-                    if (ssl_opts.pem_root_certs.empty())
-                        spdlog::warn("TLS is enabled but no --ca-cert was given and no install CA "
-                                     "was found at the standard path — verification will use the "
-                                     "SYSTEM trust store, which does NOT trust a Yuzu self-signed "
-                                     "install CA. Provide --ca-cert (e.g. "
-                                     "/etc/yuzu/certs/default-ca.pem) or use --no-tls for a "
-                                     "dev/demo stack.");
+                    if (ssl_opts.pem_root_certs.empty()) {
+                        // PKI #1303: fail CLOSED. No CA pinned and no install CA
+                        // discovered → an empty pem_root_certs makes gRPC verify
+                        // against the SYSTEM trust store, which does NOT trust a Yuzu
+                        // self-signed install CA. With the gateway one-way-TLS edge
+                        // live, that is a MITM window (any publicly-trusted impostor
+                        // cert for the dial host would be accepted) on the command
+                        // fan-out plane. Refuse to start unless the operator has
+                        // DELIBERATELY opted into the system trust store (server leaf
+                        // signed by a public/corporate CA already in the store).
+                        if (!cfg_.tls_allow_system_trust) {
+                            spdlog::error(
+                                "TLS is enabled but no CA could be pinned: --ca-cert was not given "
+                                "and no install CA was found at the standard path "
+                                "(/etc/yuzu/certs/default-ca.pem). Refusing to connect with the "
+                                "SYSTEM trust store, which does NOT trust a Yuzu self-signed "
+                                "install CA — that would be a fail-open MITM posture. Fix one of: "
+                                "provide --ca-cert; ensure the install CA exists; pass "
+                                "--tls-system-roots if the server cert is signed by a public/"
+                                "corporate CA already in the system store; or --no-tls for a "
+                                "dev/demo stack.");
+                            return false;
+                        }
+                        spdlog::warn("TLS is enabled with no pinned CA — using the SYSTEM trust "
+                                     "store by explicit --tls-system-roots. This is safe ONLY if "
+                                     "the server certificate chains to a CA already trusted by the "
+                                     "system (public/corporate root), NOT a Yuzu self-signed "
+                                     "install CA.");
+                    }
                 }
 
                 // Client certificate: prefer cert store, fall back to PEM files

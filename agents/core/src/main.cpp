@@ -84,6 +84,13 @@ int main(int argc, char* argv[]) {
         ->each([&cfg](const std::string&) { cfg.tls_enabled = false; });
     app.add_option("--ca-cert", cfg.tls_ca_cert, "PEM CA certificate for server verification")
         ->envname("YUZU_CA_CERT");
+    app.add_flag("--tls-system-roots",
+                 "Allow TLS verification against the SYSTEM trust store when no CA is pinned "
+                 "(no --ca-cert and no install CA found). Use ONLY when the server certificate "
+                 "chains to a public/corporate CA already in the system store — otherwise the "
+                 "agent fails closed (#1303).")
+        ->envname("YUZU_TLS_SYSTEM_ROOTS")
+        ->each([&cfg](const std::string&) { cfg.tls_allow_system_trust = true; });
     app.add_option("--client-cert", cfg.tls_client_cert, "PEM client certificate for mTLS")
         ->envname("YUZU_CLIENT_CERT");
     app.add_option("--client-key", cfg.tls_client_key, "PEM client private key for mTLS")
