@@ -12,6 +12,7 @@ __declspec(allocate(".CRT$XCB")) [[maybe_unused]] static void(__cdecl* p_diag_in
 #endif
 
 #include <yuzu/agent/agent.hpp>
+#include <yuzu/agent/env_util.hpp>
 #include <yuzu/agent/identity_store.hpp>
 #include <yuzu/json_log_formatter.hpp>
 #include <yuzu/version.hpp>
@@ -51,28 +52,10 @@ static void on_signal(int sig) {
         a->stop();
 }
 
-namespace {
-// Value-aware truthiness for boolean env vars. CLI11's flag/envname binding is
-// presence-only (any value, including "0"/"false"/"", reads as true), which is a
-// footgun for a security flag like YUZU_TLS_SYSTEM_ROOTS (#1303 M-1). Accept the
-// usual affirmatives; everything else (incl. unset, empty, "0", "false") is false.
-bool env_truthy(const char* v) {
-    if (!v)
-        return false;
-    std::string s{v};
-    // Trim surrounding whitespace — a value templated from config management can
-    // carry a stray leading/trailing space (Hermes #1303 INFO); without this
-    // " true" would read false. Still safe-direction, just less surprising.
-    const auto ws = [](unsigned char c) { return std::isspace(c) != 0; };
-    while (!s.empty() && ws(static_cast<unsigned char>(s.front())))
-        s.erase(s.begin());
-    while (!s.empty() && ws(static_cast<unsigned char>(s.back())))
-        s.pop_back();
-    for (char& c : s)
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    return s == "1" || s == "true" || s == "yes" || s == "on";
-}
-} // namespace
+// Value-aware truthiness for YUZU_TLS_SYSTEM_ROOTS / boolean env vars now lives in
+// <yuzu/agent/env_util.hpp> (yuzu::agent::env_truthy) so the unit test can cover the
+// truth table (#1332 review MEDIUM). Brought into scope below.
+using yuzu::agent::env_truthy;
 
 int main(int argc, char* argv[]) {
     fprintf(stderr, "[DIAG] main() entered\n");
@@ -184,6 +167,10 @@ int main(int argc, char* argv[]) {
                    "Update check interval in seconds (default: 21600 = 6h)")
         ->default_val(21600)
         ->envname("YUZU_UPDATE_CHECK_INTERVAL");
+    app.add_flag("--dex-disable", cfg.dex_disable,
+                 "Disable the Guardian DEX crash recorder (collect no process-crash "
+                 "telemetry). Deploy-time opt-out; not a server-side runtime toggle.")
+        ->envname("YUZU_AGENT_DEX_DISABLE");
 
     // Windows service management
     bool install_service = false;
@@ -308,5 +295,11 @@ int main(int argc, char* argv[]) {
     g_agent.store(agent.get(), std::memory_order_release);
     agent->run();
 
+    // A fatal STARTUP failure (e.g. the fail-closed TLS posture refused to
+    // connect, #1303) must surface as a non-zero exit so systemd `Restart=`,
+    // Docker, and the Windows SCM see it — a silent EXIT_SUCCESS would hide it
+    // (#1332 review MEDIUM).
+    if (agent->startup_failed())
+        return EXIT_FAILURE;
     return EXIT_SUCCESS;
 }

@@ -45,6 +45,10 @@ Full design: `docs/auth-mfa-design.md`. Summary:
   protected by the same 0600 file mode that backs `password_hash`.
   Encryption-at-rest (AES-256-GCM with key in `auth_kv`) is a follow-up;
   the `auth_kv` table is provisioned empty.
+  **ADR-0010 (2026-06-10) supersedes the `auth_kv` plan:** the mechanism is
+  `SecretCodec` (AES-256-GCM, DEK wrapped by the `KeyProvider`-custodied KEK),
+  landing with the `auth` store's Postgres migration. `auth_kv` will not be
+  used for this purpose.
 - **CLI flags / Config** — `--mfa-enforcement <optional|admin-only|required>`
   (PR 1 honours `optional` only), `--mfa-step-up-window-secs` (default
   300), `--mfa-login-pending-secs` (default 120).
@@ -361,10 +365,14 @@ durable credential the attacker can present for **persistent direct mTLS
 reconnect**, bypassing the gateway entirely — it **survives gateway eviction**.
 Compensating controls (why this is accepted for M1, not a live break):
 
-- Every forged leaf is recorded in `ca_issued` and is **revocable** — and #1290
-  stamps `via=gateway_proxy` on the `ca.cert.issued` audit + issuance metric, so
-  an incident responder can **scope and bulk-revoke the gateway-issued population**
-  after a gateway compromise (the row the forensic control depends on).
+- Every forged leaf is recorded in `ca_issued` and is **revocable**, so the
+  forged population is bounded and recoverable. **Note (open #1290 / F-4):** the
+  `via=gateway_proxy` discriminator that would let a responder *cheaply* scope and
+  bulk-revoke only the gateway-issued leaves is **not yet implemented** — the
+  `ca.cert.issued` audit + issuance metric carry no origin label at this head. Until
+  #1290 lands, incident scoping after a gateway compromise is by issuance
+  **timestamps + the gateway's enrollment window**, not a label query. (See
+  `docs/security-reviews/pki-pr5-gateway-tls.md` F-4.)
 - The gateway authenticates to the server over **upstream mutual TLS** (a rogue
   gateway cannot reach the issuance path without being an enrolled gateway).
 - PR5c **one-way TLS** on the agent↔gateway edge mitigates the *on-path* (non-gateway-

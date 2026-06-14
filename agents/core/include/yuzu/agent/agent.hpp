@@ -51,6 +51,11 @@ struct Config {
     // OTA updates
     bool auto_update{true};                               // --no-auto-update disables
     std::chrono::seconds update_check_interval{6 * 3600}; // --update-check-interval
+
+    // Guardian DEX (Digital Experience) — fleet-wide crash recorder (slice 1)
+    bool dex_disable{false}; // --dex-disable / YUZU_AGENT_DEX_DISABLE: deploy-time opt-out;
+                             // when set, the crash recorder never arms and no crash
+                             // telemetry is collected.
 };
 
 /**
@@ -69,6 +74,15 @@ public:
 
     /** Block and run until stop() is called or a fatal error occurs. */
     virtual void run() = 0;
+
+    /**
+     * True if run() returned because of a fatal STARTUP failure (e.g. the
+     * fail-closed TLS posture refused to connect, #1303). main() maps this to a
+     * non-zero exit so systemd `Restart=`, Docker, and Windows SCM see the
+     * failure — a silent EXIT_SUCCESS would hide it. False after a normal
+     * stop()-driven shutdown. Defaults false for impls that never fail closed.
+     */
+    [[nodiscard]] virtual bool startup_failed() const noexcept { return false; }
 
     /** Signal the agent to gracefully shut down. Thread-safe. */
     virtual void stop() noexcept = 0;

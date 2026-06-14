@@ -600,6 +600,10 @@ bool ensure_default_certs(const fs::path& dir, const std::string& hostname, CaSt
     auto ca_fp = pki::fingerprint_sha256(*ca_cert_pem);
     if (!ca_info || !ca_fp)
         return false;
+    // #1296: STABLE key-based CA identity stamped on every issued row so an
+    // "issued by this CA" query survives a subordinate re-key. Best-effort: a
+    // derivation miss leaves the field blank (the row stays serial-addressable).
+    const std::string ca_key_id = pki::issuer_key_id(*ca_cert_pem).value_or(std::string{});
     // Leaves are sized to the CA's exact notAfter so they never outlive the
     // issuer (the x509_ca leaf-<=-CA invariant would otherwise reject them).
     // #1302: backdate notBefore by the clock-skew allowance — mirrors the CA root
@@ -636,7 +640,12 @@ bool ensure_default_certs(const fs::path& dir, const std::string& hostname, CaSt
 
     const std::array<LeafSpec, 3> leaves = {{
         {"default-https", "default-https.pem", "https", pki::LeafUsage{.server_auth = true}},
-        {"default-server", "default-server.pem", "server", pki::LeafUsage{.server_auth = true}},
+        // The server is a server to agents/gateway AND a client when it forwards
+        // commands to the gateway's mgmt plane over mutual TLS (#1314), so its leaf
+        // needs clientAuth too — otherwise a strict verifier rejects it as a client
+        // cert and the mTLS command-forwarding dial fails.
+        {"default-server", "default-server.pem", "server",
+         pki::LeafUsage{.server_auth = true, .client_auth = true}},
         // The gateway is a server to agents AND a client to the server upstream.
         {"default-gateway", "default-gateway.pem", "gateway",
          pki::LeafUsage{.server_auth = true, .client_auth = true}},
@@ -673,6 +682,8 @@ bool ensure_default_certs(const fs::path& dir, const std::string& hostname, CaSt
             rec.not_after = to_epoch(ca_info->not_after);
             rec.cert_pem = kc->cert_pem;
             rec.issued_by = "system:default-certs";
+            rec.issuer_fingerprint = *ca_fp;
+            rec.issuer_key_id = ca_key_id;
             if (!ca_store->record_issued(rec)) {
                 spdlog::error("default_certs: failed to record issued '{}' in ca.db — aborting "
                               "(the inventory must be consistent for revocation / rotation)",

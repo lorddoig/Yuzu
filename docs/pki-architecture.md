@@ -63,9 +63,9 @@ Created via `MigrationRunner` (namespace `ca_store`), opened `FULLMUTEX` + WAL +
   subordinate import, PR6).
 - `ca_issued(serial_hex PRIMARY KEY, subject, san, purpose, not_after, status,
   revocation_reason, revoked_at, issued_at, issued_by, enrollment_request_id,
-  cert_pem)`.
+  cert_pem, issuer_fingerprint, issuer_key_id)`.
 - `ca_crl_versions(version PRIMARY KEY, der, this_update, next_update,
-  published_at)`.
+  published_at, issuer_fingerprint, issuer_key_id)`.
 
 Invariants: `key_ref` is opaque (pass to `load_key`, never parse). `revoke()`
 uses `RETURNING` for change detection — never `sqlite3_changes()` on the shared
@@ -181,7 +181,7 @@ source:
 |---|---|---|
 | gateway → server upstream (`GatewayUpstream`, :50055) | **mutual TLS** | Both peers hold CA-issued certs (the gateway uses the `default-gateway` leaf, which has `serverAuth`+`clientAuth`). No bootstrap problem. |
 | agent → gateway (:50051) | **one-way TLS (PR5c; live-wired in PR5b)** | The vendored+patched grpcbox (`_checkouts/grpcbox`) lets the agent listener run **server-authenticated** TLS (`verify_none` + `fail_if_no_peer_cert=false`) — encrypted + gateway-authenticated, **no client cert required**, so an unenrolled agent still bootstraps. Enabled in `sys.config.prod`; distributing the CA to agents + the deployed-compose wiring land in PR5b (the shipped composes are still plaintext until then). Agent identity stays app-layer (`gateway_observed_peer`, #1064), not transport. |
-| operator → gateway mgmt (:50063) | **plaintext / strict mTLS** | The privileged operator/command plane. Do NOT one-way-TLS it (would be encrypted-but-unauthenticated). Keep on a trusted network, or require client certs via strict mTLS (the patched grpcbox's defaults — omit `verify`/`fail_if_no_peer_cert`); the server's command client presents a cert, so mTLS works here with no bootstrap problem. |
+| server → gateway mgmt (:50063) | **strict mutual TLS (#1314)** | The privileged command-fan-out plane. The reference-gateway topology now ships it as **strict mTLS**: the gateway mgmt listener requires a CA-issued client cert (the patched grpcbox's `verify_peer`+`fail_if_no_peer_cert` defaults), and the C++ server's command-forwarding client presents its server leaf and verifies the gateway against the install CA (`build_gateway_command_credentials`, fail-closed if the certs are missing). A container with no CA-issued cert — including a compromised agent — is rejected at the TLS layer, instead of the previous plaintext+unauthenticated plane. **Residual (#1314 M-1):** `verify_peer` authenticates to the **CA, not to the server's identity**, so *any* holder of *any* CA-issued cert passes — not only an enrolled agent's per-agent leaf, but also another agent's stolen leaf+key, or the `default-server`/`default-gateway` leaves. A compromised enrolled agent that extracts its own cert+key from its data dir can therefore still reach the mgmt plane. Pinning the mgmt peer to the server's identity (CN/SAN or a dedicated EKU) is the cryptographic-identity-binding follow-up (QUIC-era, like the agent edge). A plaintext stack (`--no-tls`) keeps it insecure and must stay on a trusted network. |
 
 > **⚠ SECURITY — do not expose the plaintext gateway agent edge to an untrusted
 > network.** The gateway is the command fan-out plane: it pushes
@@ -347,8 +347,23 @@ validating *after* it. Only the issuer's cert (and the chain above it) changes.
 
 **Schema:** `ca_root.chain_pem` (migration v4) holds the parent chain above the
 issuing cert (empty in Builtin). `CaRoot.mode` records `builtin`/`subordinate`.
-Issued-cert `issuer_fingerprint` (v2) links each leaf to the root that signed it,
-so a re-key does not orphan the inventory.
+Issued-cert `issuer_fingerprint` (v2) records the issuance-time **cert** fingerprint
+as forensic metadata.
+
+**Stable CA identity (`issuer_key_id`, migration v5, #1296).** `issuer_fingerprint`
+hashes the whole issuer cert, so a subordinate re-key (same key, new cert) splits it
+into two values over one signing key — an "issued by THIS CA" query keyed on the
+*current* root fingerprint would silently orphan every leaf minted before the swap.
+`issuer_key_id` (`pki::issuer_key_id` — SHA-256 of the issuer's `subjectPublicKey`)
+depends only on the key, so it is **invariant across the re-key**. It is the correct
+key for inventory grouping: `CaStore::list_issued_by_key_id(key_id)` returns leaves
+minted both before and after an import with no rewrite (the import keeps the key, so
+the id is unchanged). Stamped at every issuance site (agent enrollment, default
+certs, CRL publish) and surfaced in `GET /api/v1/ca/issued` + the `list_issued_certs`
+MCP tool. `issuer_fingerprint` is retained as issuance-time forensic metadata; an
+empty `issuer_key_id` (pre-v5 / unpopulated rows) is the not-a-CA-identity sentinel
+and never matches the query. **Neither field is ever an admission/revocation key** —
+admission verifies by key+DN (`is_yuzu_issued`→`verify_chain`), revocation by serial.
 
 **Issued chain:** `sign_agent_csr` returns `cert_pem + chain_pem` as the
 `issued_ca_chain`, so a gateway/agent leaf receives a full path to the corporate
