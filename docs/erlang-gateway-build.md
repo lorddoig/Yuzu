@@ -34,6 +34,8 @@ command -v erl >/dev/null || { echo "Erlang missing"; exit 1; }
 
 The helper probes kerl → asdf → Homebrew (macOS) → MSYS2 installer (Windows) and **always returns 0** so it can't trip the caller's `set -e`. Callers MUST verify `command -v erl` themselves. Default version tracks `release.yml`'s `erlef/setup-beam` `otp-version` — bump both together. Native `cmd.exe`/PowerShell is out of scope; documented Windows build path is MSYS2 bash.
 
+**macOS: install `brew install erlang@28`, NOT plain `brew install erlang`.** The unversioned formula tracks the latest OTP (29+), on which the gateway build fails — dep `chatterbox` uses the now-removed `catch` expression and the project compiles with `warnings_as_errors` (symptom: `Compiling .../chatterbox/src/h2_stream_set.erl failed ... 'catch ...' is deprecated`). `erlang@28` is keg-only (not linked onto PATH); the helper prepends its keg automatically and now **rejects a wrong-major `erl` already on PATH** so a stray OTP 29 install can't silently shadow the pinned keg.
+
 ## Standing Erlang pitfalls
 
 | Area | Issue |

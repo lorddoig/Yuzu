@@ -50,16 +50,32 @@ _yz_log() { printf '[ensure-erlang] %s\n' "$*" >&2; }
 # may have left PATH in an unusual state (also useful in test harnesses).
 _yz_uname=$(uname -s 2>/dev/null || echo unknown)
 
-# Liveness probe: `erl` exists AND can be invoked. Catches broken symlinks,
-# missing libs, wrong-arch binaries.
+# Desired OTP major (e.g. "28" from "28" or "28.4.2"). Empty / non-numeric ->
+# no version enforcement.
+_yz_desired_major="${_yz_desired_erlang%%.*}"
+case "$_yz_desired_major" in ''|*[!0-9]*) _yz_desired_major="" ;; esac
+
+# Liveness + version probe: `erl` exists, runs, AND (when a desired major is
+# known and readable) matches it. Catches broken symlinks, missing libs,
+# wrong-arch binaries — and a wrong-major erl already on PATH (e.g. a plain
+# `brew install erlang` giving OTP 29 when the gateway needs 28), so the probes
+# below can reach the version-pinned keg instead of silently building on the
+# wrong OTP. If the release can't be read, fail open (accept) — never stricter
+# than the old liveness-only behaviour.
 _yz_have_erl() {
     command -v erl >/dev/null 2>&1 || return 1
-    erl -version >/dev/null 2>&1
+    erl -version >/dev/null 2>&1 || return 1
+    [ -n "$_yz_desired_major" ] || return 0
+    _yz_erl_rel=$(erl -noshell -eval \
+        'io:format("~s", [erlang:system_info(otp_release)]), halt()' 2>/dev/null)
+    [ -n "$_yz_erl_rel" ] || return 0
+    [ "$_yz_erl_rel" = "$_yz_desired_major" ]
 }
 
 _yz_cleanup() {
-    unset _yz_desired_erlang _yz_activated _yz_kerl_match _yz_asdf_erl \
-          _yz_brew_prefix _yz_win_match _yz_win_bindir _yz_root _yz_cand \
+    unset _yz_desired_erlang _yz_desired_major _yz_erl_rel _yz_activated \
+          _yz_kerl_match _yz_asdf_erl _yz_brew_prefix _yz_brew_formula \
+          _yz_win_match _yz_win_bindir _yz_root _yz_cand \
           _yz_ver _yz_prev_nullglob _yz_uname _yz_orig_path
     unset -f _yz_log _yz_have_erl _yz_cleanup
 }
@@ -138,16 +154,25 @@ if [ -z "$_yz_activated" ] && command -v asdf >/dev/null 2>&1; then
 fi
 
 # 3. macOS Homebrew (Intel `/usr/local`, Apple Silicon `/opt/homebrew` — both
-#    handled by `brew --prefix erlang`).
+#    handled by `brew --prefix`). Prefer the version-pinned keg `erlang@<major>`
+#    over the unversioned `erlang` formula: plain `brew install erlang` tracks
+#    the latest OTP (29+), which fails the gateway build (chatterbox `catch`
+#    deprecation under warnings_as_errors). The pinned keg is keg-only, so its
+#    bin is not linked onto PATH by default — prepend it here.
 if [ -z "$_yz_activated" ] && [ "$_yz_uname" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
-    _yz_brew_prefix=$(brew --prefix erlang 2>/dev/null || true)
-    if [ -n "$_yz_brew_prefix" ] && [ -d "$_yz_brew_prefix/bin" ]; then
-        export PATH="$_yz_brew_prefix/bin:$PATH"
-        if _yz_have_erl; then
-            _yz_log "Homebrew erlang: $_yz_brew_prefix"
-            _yz_activated="brew"
+    for _yz_brew_formula in ${_yz_desired_major:+"erlang@$_yz_desired_major"} erlang; do
+        _yz_brew_prefix=$(brew --prefix "$_yz_brew_formula" 2>/dev/null || true)
+        if [ -n "$_yz_brew_prefix" ] && [ -d "$_yz_brew_prefix/bin" ]; then
+            export PATH="$_yz_brew_prefix/bin:$PATH"
+            if _yz_have_erl; then
+                _yz_log "Homebrew erlang: $_yz_brew_prefix"
+                _yz_activated="brew"
+                break
+            fi
+            # wrong-major / broken keg — undo this probe's PATH mutation
+            PATH="$_yz_orig_path"
         fi
-    fi
+    done
 fi
 
 # 4. MSYS2 on Windows: probe standard installer paths.
@@ -196,7 +221,7 @@ if [ -z "$_yz_activated" ]; then
     _yz_log "Install options:"
     _yz_log "  - kerl:    https://github.com/kerl/kerl"
     _yz_log "  - asdf:    asdf plugin add erlang && asdf install erlang $_yz_desired_erlang"
-    _yz_log "  - macOS:   brew install erlang"
+    _yz_log "  - macOS:   brew install erlang@${_yz_desired_major:-28}  (NOT plain 'brew install erlang' -> latest OTP breaks the gateway build)"
     _yz_log "  - Windows: https://www.erlang.org/downloads (installs to C:\\Program Files\\Erlang OTP\\)"
 fi
 
